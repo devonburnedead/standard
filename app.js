@@ -29,6 +29,7 @@ const mondayOf = (d) => addDays(d, d.getDay() === 0 ? -6 : 1-d.getDay());
 
 /* ================= storage ================= */
 const LS = "standard-v1";
+const MEAL = [["breakfast","Breakfast","sunrise"],["lunch","Lunch","sun"],["dinner","Dinner","moon"],["snack","Snack","apple"]];
 function blank(){ return {v:4, days:{}, food:{}, water:{}, bw:[], lifts:[], custom:[], set:{p:100, k:2000, w:8}}; }
 // v1/v2 kept habits as d:[4 flags]; v3 keys them by habit id. The old score is kept so past streaks still count.
 const OLD_ORDER = ["deep","workout","read","steps"];
@@ -41,12 +42,22 @@ function migrateDay(d){
 function renameOld(D){ D.lifts.forEach((s) => s.exercises.forEach((e) => { if (ALIAS[e.name]) e.name = ALIAS[e.name]; })); }
 function norm(d){
   const b = blank();
-  if (!d || typeof d !== "object") return b;
-  for (const k in b) if (d[k] == null || typeof d[k] !== typeof b[k] || Array.isArray(d[k]) !== Array.isArray(b[k])) d[k] = b[k];
+  // All Standard exports since v1 contain these collections. Never repair a
+  // damaged backup by silently replacing an unreadable collection with blanks.
+  for (const k in b) if (d?.[k] == null || typeof d[k] !== typeof b[k] || Array.isArray(d[k]) !== Array.isArray(b[k])) throw new Error("Invalid " + k);
+  if (!Number.isInteger(d.v) || d.v < 1 || d.v > b.v) throw new Error("Unknown backup version");
+  for (const w of d.bw) if (typeof w.date !== "string" || !Number.isFinite(w.kg)) throw new Error("Invalid weigh-in");
+  for (const s of d.lifts) {
+    if (typeof s.date !== "string" || !Array.isArray(s.exercises)) throw new Error("Invalid session");
+    for (const e of s.exercises) {
+      if (typeof e.name !== "string" || !Array.isArray(e.sets) || e.sets.some((x) => !x || typeof x !== "object")) throw new Error("Invalid exercise");
+    }
+  }
   d.set = Object.assign(b.set, d.set);
+  if (![d.set.p, d.set.k].every((x) => Number.isFinite(x) && x > 0) || (d.set.goalDate && typeof d.set.goalDate !== "string")) throw new Error("Invalid targets");
   for (const k in d.days) d.days[k] = migrateDay(d.days[k]);
   // v2 menu entries had slots from a generated menu; keep them as plain extras.
-  const slots = new Set(MEALS.map((m) => m[0]));
+  const slots = new Set([...MEAL, ...MEALS].map((m) => m[0]));
   for (const k in d.food) d.food[k].forEach((f) => { if (f.slot && !slots.has(f.slot)) delete f.slot; });
   renameOld(d);
   if (d.v < 4) { if (d.set.k === 2700) d.set.k = 2000; if (d.set.p === 150) d.set.p = 100; } // v4: bulk -> cut
@@ -91,23 +102,33 @@ function absorb(D, o){
 }
 let broken = false;
 function snap(raw){ if (broken) return; try { const day = today(); if (localStorage.getItem(LS+"-snapdate") !== day) { localStorage.setItem(LS+"-snap", raw); localStorage.setItem(LS+"-snapdate", day); } } catch(e){} }
+// Import into a copy so a bad legacy entry cannot corrupt the next save.
+function mergeLegacy(D, o){
+  const copy = JSON.parse(JSON.stringify(D)), got = absorb(copy, o);
+  if (!got) throw new Error("Unknown backup");
+  return {data:norm(copy), got};
+}
 function load(){
   let raw = null;
-  try { raw = localStorage.getItem(LS); } catch(e){}
-  if (raw) {
+  try { raw = localStorage.getItem(LS); } catch(e){ broken = true; return blank(); }
+  if (raw !== null) {
     // Once a day keep yesterday's copy, so a bad update can be rolled back from Settings.
-    snap(raw);
-    try { return norm(JSON.parse(raw)); }
+    try { const data = norm(JSON.parse(raw)); snap(raw); return data; }
     // Never overwrite data we could not read: keep a copy and stop saving until a backup is imported or the data is deleted.
     catch(e){ broken = true; try { localStorage.setItem(LS+"-broken-"+Date.now(), raw); } catch(_){} }
   }
-  const D = blank();
-  ["daily-standard-v1","wtrack_v1","ft-v2"].forEach((k) => { try { absorb(D, JSON.parse(localStorage.getItem(k))); } catch(e){} });
+  let D = blank();
+  ["daily-standard-v1","wtrack_v1","ft-v2"].forEach((k) => {
+    try { const legacy = localStorage.getItem(k); if (legacy) D = mergeLegacy(D, JSON.parse(legacy)).data; } catch(e){}
+  });
   return D;
 }
 let DB = load();
 let saveOk = true;
-function save(){ if (broken) { saveOk = false; return; } try { localStorage.setItem(LS, JSON.stringify(DB)); saveOk = true; } catch(e){ saveOk = false; } }
+function persist(data){
+  try { localStorage.setItem(LS, JSON.stringify(data)); return true; } catch(e){ return false; }
+}
+function save(){ saveOk = !broken && persist(DB); }
 
 /* ================= daily backup file ================= */
 // No tokens anywhere: on the first tap of each day the app saves standard-DATE.json to Downloads, and Syncthing on the phone carries it to the laptop.
@@ -122,20 +143,19 @@ function download(){
 function dailyBackup(){
   try {
     const day = today();
-    if (localStorage.getItem(BK) === day || (!DB.lifts.length && !Object.keys(DB.food).length && !DB.bw.length && !Object.keys(DB.days).length)) return;
+    if (broken || localStorage.getItem(BK) === day || (!DB.lifts.length && !Object.keys(DB.food).length && !DB.bw.length && !Object.keys(DB.days).length)) return;
     download(); localStorage.setItem(BK, day);
   } catch(e){}
 }
 addEventListener("pointerup", dailyBackup); // pointerup, not pointerdown: only it counts as a tap that may start a download
 // Another open copy (installed app plus a browser tab) saved: take its data, or the next save here would erase it.
-addEventListener("storage", (e) => { if (e.key !== LS || !e.newValue) return; try { DB = norm(JSON.parse(e.newValue)); draft = null; rerender(); } catch(_){} });
+addEventListener("storage", (e) => { if (e.key !== LS || !e.newValue) return; try { DB = norm(JSON.parse(e.newValue)); broken = false; saveOk = true; draft = null; rerender(); } catch(_){} });
 save();
 try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch(e){}
 
 /* ================= food: four meals, two sliders each ================= */
 const foodList = (k) => DB.food[k] || [];
 const totals = (k) => foodList(k).reduce((t,f) => (t.k += f.k*f.q, t.p += f.p*f.q, t), {k:0, p:0});
-const MEAL = [["breakfast","Breakfast","sunrise"],["lunch","Lunch","sun"],["dinner","Dinner","moon"],["snack","Snack","apple"]];
 const mealRec = (k, id) => foodList(k).find((f) => f.slot === id);
 const mealVal = (id) => { const f = mealRec(today(), id); return f ? {p:f.p*f.q, k:f.k*f.q} : {p:0, k:0}; };
 // One entry per meal per day; zero on both sliders removes it. Older days keep their dish-by-dish entries, which still count in totals().
@@ -164,7 +184,7 @@ function kcalTarget(){
 }
 
 /* ================= training ================= */
-const isDone = (x) => x.done && (num(x.w) > 0 || num(x.r) > 0);
+const isDone = (x) => x.done && num(x.r) > 0;
 function lastPerf(name, exclude){
   for (let i = DB.lifts.length-1; i >= 0; i--) {
     const s = DB.lifts[i]; if (s === exclude) continue;
@@ -217,16 +237,21 @@ function session(day){
 }
 const keep = (rec) => { if (!DB.lifts.includes(rec)) DB.lifts.push(rec); };
 // Import, restore and delete swap the whole store; the unsaved draft goes too, or its old ticks would be written into the new data.
-function replaceDB(d){ DB = d; draft = null; broken = false; save(); }
+function replaceDB(d, message){
+  if (!persist(d)) return toast("Couldn’t save changes. Your current log is unchanged.");
+  DB = d; draft = null; broken = false; saveOk = true;
+  if (message) toast(message);
+}
 // Changing a set's weight moves the later sets you have not ticked by the same amount, so the step-down shape survives.
 // Both take the record on screen, so a tick after midnight still lands in the session it belongs to.
 function bump(rec, i, k, f, d){
   const S = rec.exercises[i].sets; keep(rec);
   const cur = num(S[k][f]), v = Math.max(0, r1(cur + d)), step = v - cur; S[k][f] = v;
+  if (f === "r" && !v) S[k].done = false;
   if (f === "w") for (let m = k+1; m < S.length; m++) if (!S[m].done) S[m].w = Math.max(0, r1(num(S[m].w) + step));
   commit();
 }
-function tick(rec, i, k){ keep(rec); const x = rec.exercises[i].sets[k]; x.done = !x.done; buzz(12); commit(); }
+function tick(rec, i, k){ const x = rec.exercises[i].sets[k]; if (num(x.r) <= 0) return; keep(rec); x.done = !x.done; buzz(12); commit(); }
 const setsDone = (rec) => rec.exercises.reduce((a,e) => a + e.sets.filter(isDone).length, 0);
 const setsTotal = (rec) => rec.exercises.reduce((a,e) => a + e.sets.length, 0);
 // Rough session length: sets x (40 s work + rest).
@@ -344,10 +369,10 @@ function Gym({nav}){
       return html`<div class=${"ex" + (x.sets.every(isDone) ? " done" : "")}>
         <div class="n">${x.name}${heavy ? html`<span class="pill heavy"><${Ic} n="bolt"/>Heavy</span>` : html`<span class="pill"><${Ic} n="steady"/>Steady</span>`}</div>
         <div class="why">${heavy ? "Top set first, then lighter. " : "Same weight every set. "}${why}</div>
-        ${x.sets.map((s, k) => html`<div class=${"set" + (s.done ? " sd" : "")}><span class="sn">${k+1}</span>
+        ${x.sets.map((s, k) => html`<div class=${"set" + (isDone(s) ? " sd" : "")}><span class="sn">${k+1}</span>
           <div class="step"><button aria-label="Less weight" onClick=${() => bump(rec, i, k, "w", -2.5)}>−</button><div>${fmt(num(s.w))}<small>kg</small></div><button aria-label="More weight" onClick=${() => bump(rec, i, k, "w", 2.5)}>+</button></div>
           <div class="step"><button aria-label="Fewer reps" onClick=${() => bump(rec, i, k, "r", -1)}>−</button><div>${num(s.r)}<small>reps</small></div><button aria-label="More reps" onClick=${() => bump(rec, i, k, "r", 1)}>+</button></div>
-          <button class="tick" aria-label=${`Set ${k+1} done`} aria-pressed=${!!s.done} onClick=${() => tick(rec, i, k)}><${Ic} n="check"/></button></div>`)}
+          <button class="tick" aria-label=${`Set ${k+1} done`} disabled=${num(s.r) <= 0} aria-pressed=${!!isDone(s)} onClick=${() => tick(rec, i, k)}><${Ic} n="check"/></button></div>`)}
       </div>`; })}
     <button class="btn ic-l" style="width:100%;margin-top:8px;padding:16px;display:flex" disabled=${!n} onClick=${() => { toast(`${n} sets logged.`); nav.go("today"); }}><${Ic} n="check"/>${n === tot ? "Finish workout" : "Finish early"}</button>`;
 }
@@ -387,10 +412,10 @@ function weightSvg(avg, goal, wk){
   s += `<text class="ax" x="${px}" y="${H-6}" text-anchor="start" ${ink(.55)}>${short(avg[0].x)}</text><text class="ax" x="${W-pr}" y="${H-6}" text-anchor="end" ${ink(.55)}>${short(goal.date)}</text>`;
   return s;
 }
-const WEEKDAYS = ["M","T","W","T","F","S"];
+const WEEKDAYS = ["M","T","W","T","F","S","S"];
 function Progress(){
   const avg = bwAvg(), S = DB.set, goal = goalOf(), tk = today(), mon = mondayOf(new Date());
-  const hasGoal = goal.kg && goal.date, now = avg[avg.length-1], wk = pace(avg), weekKeys = Array.from({length:6}, (_, j) => key(addDays(mon, j)));
+  const hasGoal = goal.kg && goal.date, now = avg[avg.length-1], wk = pace(avg), weekKeys = Array.from({length:WEEKDAYS.length}, (_, j) => key(addDays(mon, j)));
   const gymDay = (k) => DB.lifts.some((s) => s.date === k && s.exercises.some((e) => e.sets.some(isDone)));
   const pLvl = (k) => { const p = totals(k).p; return p >= S.p ? 2 : p >= S.p*.8 ? 1 : 0; };
   const kLvl = (k) => { const c = totals(k).k; return !c ? 0 : c <= S.k ? 2 : c <= S.k*1.1 ? 1 : 0; };
@@ -425,8 +450,8 @@ function Progress(){
           <div class="legend" style="opacity:.75"><span><i class="sw" style="background:#e2531f"></i>7-day average</span>${wk != null && html`<span>- - projection at your pace</span>`}</div>` : ""}`
       : html`<b>– kg</b><span class="s">Log your weight on Today to start the trend.</span>`}
     </div>
-    <h2>Wins this week<small>Mon–Sat</small></h2>
-    <div class="wins">${win("gym", n(gymDay), 6, "Gym days")}${win("protein", n((k) => pLvl(k) === 2), 6, `Protein ${S.p} g hit`)}${win("flame", n((k) => kLvl(k) === 2), 6, `Under ${S.k} kcal`)}${win("trend", up, 0, "Lifts that went up")}</div>
+    <h2>Wins this week<small>Mon–Sun</small></h2>
+    <div class="wins">${win("gym", n(gymDay), 6, "Gym days")}${win("protein", n((k) => pLvl(k) === 2), weekKeys.length, `Protein ${S.p} g hit`)}${win("flame", n((k) => kLvl(k) === 2), weekKeys.length, `Under ${S.k} kcal`)}${win("trend", up, 0, "Lifts that went up")}</div>
     <div class="card" style="margin-top:10px"><div class="week"><span></span>${WEEKDAYS.map((d, i) => html`<span class=${"h" + (weekKeys[i] === tk ? " td" : "")}>${d}</span>`)}${row("Gym", (k) => gymDay(k) ? 2 : 0)}${row("Protein", pLvl)}${row("Calories", kLvl)}</div>
       <div class="legend"><span><i class="sw" style="background:var(--ok)"></i>Hit</span><span><i class="sw" style="background:color-mix(in srgb,var(--ok) 40%,var(--sunk))"></i>Close</span><span><i class="sw" style="background:var(--sunk)"></i>Missed or ahead</span></div></div>
     <h2>Protein<small>last 14 days</small></h2>
@@ -464,8 +489,8 @@ function Settings({nav}){
     <section class="card list">
       <button class="cell" onClick=${exportData}><div class="grow"><b>Export backup</b><span class="d">Saves a .json file to your phone</span></div></button>
       <button class="cell" onClick=${() => fileRef.current.click()}><div class="grow"><b>Import</b><span class="d">A backup from this app, WrkTrack, Fitness Tracker or Daily Standard</span></div></button>
-      ${hasSnap() && html`<button class="cell" onClick=${() => { if (!armed2) { setArmed2(true); return setTimeout(() => setArmed2(false), 4000); } setArmed2(false); try { replaceDB(norm(JSON.parse(localStorage.getItem(LS+"-snap")))); toast("Restored"); } catch(e){ toast("This morning's copy can't be read"); } }}><div class="grow"><b>${armed2 ? "Tap again to go back to this morning's copy" : "Undo today's changes"}</b><span class="d">Restores the copy saved when you first opened the app today</span></div></button>`}
-      <button class="cell danger" onClick=${() => { if (!armed) { setArmed(true); return setTimeout(() => setArmed(false), 4000); } replaceDB(blank()); setArmed(false); toast("All data deleted"); rerender(); }}><div class="grow"><b>${armed ? "Tap again to delete everything (back up first)" : "Delete all data"}</b></div></button>
+      ${hasSnap() && html`<button class="cell" onClick=${() => { if (!armed2) { setArmed2(true); return setTimeout(() => setArmed2(false), 4000); } setArmed2(false); try { replaceDB(norm(JSON.parse(localStorage.getItem(LS+"-snap"))), "Restored"); } catch(e){ toast("This morning's copy can't be read"); } }}><div class="grow"><b>${armed2 ? "Tap again to go back to this morning's copy" : "Undo today's changes"}</b><span class="d">Restores the copy saved when you first opened the app today</span></div></button>`}
+      <button class="cell danger" onClick=${() => { if (!armed) { setArmed(true); return setTimeout(() => setArmed(false), 4000); } setArmed(false); replaceDB(blank(), "All data deleted"); }}><div class="grow"><b>${armed ? "Tap again to delete everything (back up first)" : "Delete all data"}</b></div></button>
     </section>
     <p class="foot">Your data stays on this phone. Once a day the app saves a backup file to Downloads (standard-DATE.json); Syncthing carries it off the phone. ${DB.lastExport ? `Last backup ${short(key(new Date(DB.lastExport)))}.` : "No backup yet."}</p>
     <input type="file" name="import" accept="application/json,.json" hidden ref=${fileRef} onChange=${(e) => importData(e.target)}/>`;
@@ -477,9 +502,8 @@ function importData(input){
   const f = input.files[0]; if (!f) return;
   f.text().then((txt) => {
     const o = JSON.parse(txt);
-    if (o && o.v >= 1 && Array.isArray(o.lifts)) { replaceDB(norm(o)); toast("Backup restored"); }
-    else { const got = absorb(DB, o); if (!got) throw 0; toast("Imported " + got); }
-    commit();
+    if (o && o.v >= 1 && Array.isArray(o.lifts)) { replaceDB(norm(o), "Backup restored"); }
+    else { const {data, got} = mergeLegacy(DB, o); replaceDB(data, "Imported " + got); }
   }).catch(() => toast("This file isn't a backup the app can read")).finally(() => { input.value = ""; });
 }
 

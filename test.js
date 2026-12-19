@@ -6,7 +6,7 @@ const read = (f) => fs.readFileSync(path.join(__dirname, f), "utf8");
 const txt = (v) => Array.isArray(v) ? v.map(txt).join("") : v == null || v === false || typeof v === "function" ? "" : String(v);
 const store = {};
 const ctx = {
-  console, setTimeout, assert: require("assert"),
+  console, setTimeout(){}, assert: require("assert"),
   htmPreact: { html: (s, ...v) => s.reduce((a, x, i) => a + x + (i < v.length ? txt(v[i]) : ""), ""), render(){}, useState: (x) => [x, () => {}], useEffect(){}, useReducer: () => [0, () => {}], useRef: () => ({}) },
   localStorage: { getItem: (k) => k in store ? store[k] : null, setItem: (k, v) => { store[k] = String(v); }, removeItem: (k) => { delete store[k]; } },
   addEventListener(){}, scrollTo(){}, navigator: {}, location: { protocol: "file:" },
@@ -50,6 +50,64 @@ function checks(){
   DB.pick = {date: "2000-01-01", day: other}; assert.strictEqual(activeDay(), planned);
   DB.pick = {date: today(), day: "Nope"}; assert.strictEqual(activeDay(), planned);
   pickDay(other); pickDay(""); assert.strictEqual(activeDay(), planned); assert.ok(!("pick" in saved()));
+
+  // A snack must still be editable after a restart, with no duplicate calories.
+  setMeal("snack", 15, 200);
+  DB = norm(saved());
+  setMeal("snack", 10, 100);
+  assert.deepStrictEqual(totals(today()), {k:100, p:10});
+  setMeal("snack", 0, 0);
+  assert.strictEqual(foodList(today()).length, 0);
+
+  // Zero reps cannot count as a completed set or a new personal best.
+  const attempt = {done:true, w:150, r:0};
+  assert.ok(!isDone(attempt));
+  assert.strictEqual(sessionBest({sets:[attempt]}), 0);
+  assert.ok(isDone({done:true, w:0, r:5}));
+  const lift = DB.lifts[0], first = lift.exercises[0].sets[0];
+  bump(lift, 0, 0, "r", -first.r);
+  assert.strictEqual(first.done, false);
+  tick(lift, 0, 0);
+  assert.strictEqual(first.done, false);
+
+  // A Sunday session counts even though it isn't a scheduled training day.
+  const RealDate = Date;
+  globalThis.Date = class extends RealDate {
+    constructor(...args){ super(...(args.length ? args : [2026, 9, 18, 12])); }
+  };
+  replaceDB(blank());
+  assert.strictEqual(activeDay(), "Sun");
+  pickDay("Mon");
+  tick(session(activeDay()), 0, 0);
+  assert.ok(Progress().includes("<b>1<em> / 6</em></b><span>Gym days"));
+  globalThis.Date = RealDate;
+
+  // Broken backups cannot replace a working log or its recovery snapshot.
+  const raw = localStorage.getItem(LS);
+  for (const d of [null, [], {v:4, lifts:[]}, {...blank(), lifts:[{date:today(), exercises:[{name:"Bench"}]}]}, {...blank(), bw:[{date:today(), kg:"70"}]}]) {
+    assert.throws(() => norm(d));
+  }
+  assert.throws(() => mergeLegacy(DB, {history:[{date:today(), exercises:[null]}]}));
+  assert.strictEqual(JSON.stringify(DB), raw);
+  const merged = mergeLegacy(DB, {history:[{date:"2024-01-01", day:"Mon", exercises:[]}]});
+  assert.strictEqual(merged.data.lifts.length, DB.lifts.length + 1);
+  for (const v of [1, 2, 3]) assert.strictEqual(norm({...blank(), v}).v, 4);
+
+  // Running out of space during a restore must keep the active workout.
+  const write = localStorage.setItem;
+  localStorage.setItem = () => { throw new Error("Quota exceeded"); };
+  replaceDB(blank());
+  localStorage.setItem = write;
+  assert.strictEqual(JSON.stringify(DB), raw);
+  assert.strictEqual(localStorage.getItem(LS), raw);
+
+  localStorage.setItem(LS + "-snap", raw);
+  localStorage.removeItem(LS + "-snapdate");
+  localStorage.setItem(LS, "null");
+  load();
+  save();
+  assert.strictEqual(localStorage.getItem(LS), "null");
+  assert.strictEqual(localStorage.getItem(LS + "-snap"), raw);
 
   console.log("ok");
 }
