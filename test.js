@@ -59,6 +59,18 @@ function checks(){
   setMeal("snack", 0, 0);
   assert.strictEqual(foodList(today()).length, 0);
 
+  // Older versions dropped the snack slot. Keep ambiguous extras visible
+  // until the user identifies which one to remove, including on past days.
+  const prior = "2025-08-09";
+  DB.food[prior] = [{n:"Snack",p:10,k:100,q:1},{n:"Snack",p:20,k:200,q:1,slot:"snack"}];
+  DB = norm(DB);
+  assert.ok(Settings({nav}).includes("2025-08-09"));
+  const extra = DB.food[prior][0];
+  assert.deepStrictEqual(totals(prior), {k:300,p:30});
+  removeExtra(prior, extra);
+  removeExtra(prior, extra); // stale handler must not remove the remaining entry
+  assert.deepStrictEqual(saved().food[prior], [{n:"Snack",p:20,k:200,q:1,slot:"snack"}]);
+
   // Zero reps cannot count as a completed set or a new personal best.
   const attempt = {done:true, w:150, r:0};
   assert.ok(!isDone(attempt));
@@ -81,6 +93,21 @@ function checks(){
   tick(session(activeDay()), 0, 0);
   assert.ok(Progress().includes("<b>1<em> / 6</em></b><span>Gym days"));
   globalThis.Date = RealDate;
+
+  // A backup with a damaged nested record cannot replace the live data.
+  const bad = [
+    {food:{[today()]:[{p:10,k:100}]}},
+    {food:{[today()]:[{p:10,k:"oops",q:1}]}},
+    {bw:[{date:"2026-02-30",kg:72}]},
+    {set:{goalDate:"not a date"}},
+    {lifts:[{date:today(), day:"Mon", exercises:[{name:"Bench",sets:[{done:true,r:"bad",w:40}]}]}]},
+  ];
+  for (const fields of bad) assert.throws(() => norm({...blank(), ...fields}), JSON.stringify(fields));
+  const oldSets = [{w:"",r:"",done:false},{w:"22.5",r:"8",done:true}];
+  assert.doesNotThrow(() => norm({...blank(), lifts:[{date:prior,day:"Mon",exercises:[{name:"Bench",sets:oldSets}]}]}));
+  localStorage.setItem(LS+"-snap", JSON.stringify(blank()));
+  localStorage.setItem(LS+"-snapdate", prior);
+  assert.strictEqual(hasSnap(), false, "yesterday's snapshot isn't today's undo");
 
   // Broken backups cannot replace a working log or its recovery snapshot.
   const raw = localStorage.getItem(LS);

@@ -40,25 +40,30 @@ function migrateDay(d){
   return {m: d.m === "bare" ? "bare" : "full", h, old};
 }
 function renameOld(D){ D.lifts.forEach((s) => s.exercises.forEach((e) => { if (ALIAS[e.name]) e.name = ALIAS[e.name]; })); }
+const validDate = v => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) && key(parseKey(v)) === v;
+const validSetValue = v => v == null || Number.isFinite(v) || (typeof v === "string" && Number.isFinite(Number(v)));
 function norm(d){
   const b = blank();
   // All Standard exports since v1 contain these collections. Never repair a
   // damaged backup by silently replacing an unreadable collection with blanks.
   for (const k in b) if (d?.[k] == null || typeof d[k] !== typeof b[k] || Array.isArray(d[k]) !== Array.isArray(b[k])) throw new Error("Invalid " + k);
   if (!Number.isInteger(d.v) || d.v < 1 || d.v > b.v) throw new Error("Unknown backup version");
-  for (const w of d.bw) if (typeof w.date !== "string" || !Number.isFinite(w.kg)) throw new Error("Invalid weigh-in");
+  for (const w of d.bw) if (!validDate(w.date) || !Number.isFinite(w.kg)) throw new Error("Invalid weigh-in");
   for (const s of d.lifts) {
-    if (typeof s.date !== "string" || !Array.isArray(s.exercises)) throw new Error("Invalid session");
+    if (!validDate(s.date) || !Array.isArray(s.exercises)) throw new Error("Invalid session");
     for (const e of s.exercises) {
-      if (typeof e.name !== "string" || !Array.isArray(e.sets) || e.sets.some((x) => !x || typeof x !== "object")) throw new Error("Invalid exercise");
+      if (typeof e.name !== "string" || !Array.isArray(e.sets) || e.sets.some((x) => !x || typeof x !== "object" || Array.isArray(x) || !validSetValue(x.w) || !validSetValue(x.r))) throw new Error("Invalid exercise");
     }
   }
   d.set = Object.assign(b.set, d.set);
-  if (![d.set.p, d.set.k].every((x) => Number.isFinite(x) && x > 0) || (d.set.goalDate && typeof d.set.goalDate !== "string")) throw new Error("Invalid targets");
+  if (![d.set.p, d.set.k].every((x) => Number.isFinite(x) && x > 0) || (d.set.goalDate && !validDate(d.set.goalDate))) throw new Error("Invalid targets");
   for (const k in d.days) d.days[k] = migrateDay(d.days[k]);
   // v2 menu entries had slots from a generated menu; keep them as plain extras.
   const slots = new Set([...MEAL, ...MEALS].map((m) => m[0]));
-  for (const k in d.food) d.food[k].forEach((f) => { if (f.slot && !slots.has(f.slot)) delete f.slot; });
+  for (const k in d.food) d.food[k].forEach((f) => {
+    if (![f.p, f.k, f.q].every(Number.isFinite) || f.q <= 0) throw new Error("Invalid meal");
+    if (f.slot && !slots.has(f.slot)) delete f.slot;
+  });
   renameOld(d);
   if (d.v < 4) { if (d.set.k === 2700) d.set.k = 2000; if (d.set.p === 150) d.set.p = 100; } // v4: bulk -> cut
   d.v = 4;
@@ -465,7 +470,16 @@ function Progress(){
 const KEY_LIFTS = [["Conventional Deadlift","Deadlift"],["Weighted Pull-up (med-wide)","Weighted pull-up"],["Barbell Flat Bench Press","Bench press"],["Barbell Back Squat","Squat"]];
 
 /* ================= Settings ================= */
+const isExtra = (date, item) => !MEAL.some(([id]) => mealRec(date, id) === item);
+function removeExtra(date, item){
+  const list = foodList(date);
+  if (!list.includes(item) || !isExtra(date, item)) return;
+  const food = {...DB.food, [date]:list.filter(f => f !== item)};
+  replaceDB({...DB, food}, "Extra entry removed");
+}
 function Settings({nav}){
+  const extras = Object.keys(DB.food).sort().reverse().flatMap(date =>
+    foodList(date).filter(item => isExtra(date, item)).map(item => ({date, item})));
   const S = DB.set, fileRef = useRef(), [armed, setArmed] = useState(false), [armed2, setArmed2] = useState(false);
   const goal = goalOf();
   const setT = (f, v) => { if (num(v) > 0) { S[f] = num(v); save(); toast("Saved"); rerender(); } };
@@ -486,16 +500,23 @@ function Settings({nav}){
     <section class="card list"><div class="cell"><div class="grow"><b>Theme</b></div>
       <div class="seg3">${[["dark","Dark"],["light","Light"],["auto","Auto"]].map(([v,l]) => html`<button class=${theme() === v ? "on" : ""} aria-pressed=${theme() === v} onClick=${() => { setTheme(v); rerender(); }}>${l}</button>`)}</div></div></section>
     <h2>Your data</h2>
+    ${extras.length > 0 && html`<details class="card list">
+      <summary class="cell">Review extra meals (${extras.length})</summary>
+      <p class="cell">These entries count toward your totals. Remove only confirmed duplicates.</p>
+      ${extras.map(({date,item}) => html`<button class="cell" onClick=${() => {
+        if (confirm("Remove this extra meal from " + date + "?")) removeExtra(date,item);
+      }}><div class="grow"><b>${String(item.n || "Meal")} · ${date}</b><span class="d">${item.k*item.q} kcal · ${item.p*item.q} g protein</span></div>Remove</button>`)}
+    </details>`}
     <section class="card list">
       <button class="cell" onClick=${exportData}><div class="grow"><b>Export backup</b><span class="d">Saves a .json file to your phone</span></div></button>
       <button class="cell" onClick=${() => fileRef.current.click()}><div class="grow"><b>Import</b><span class="d">A backup from this app, WrkTrack, Fitness Tracker or Daily Standard</span></div></button>
-      ${hasSnap() && html`<button class="cell" onClick=${() => { if (!armed2) { setArmed2(true); return setTimeout(() => setArmed2(false), 4000); } setArmed2(false); try { replaceDB(norm(JSON.parse(localStorage.getItem(LS+"-snap"))), "Restored"); } catch(e){ toast("This morning's copy can't be read"); } }}><div class="grow"><b>${armed2 ? "Tap again to go back to this morning's copy" : "Undo today's changes"}</b><span class="d">Restores the copy saved when you first opened the app today</span></div></button>`}
+      ${hasSnap() && html`<button class="cell" onClick=${() => { if (!armed2) { setArmed2(true); return setTimeout(() => setArmed2(false), 4000); } setArmed2(false); try { replaceDB(norm(JSON.parse(localStorage.getItem(LS+"-snap"))), "Restored"); } catch(e){ toast("Saved copy can't be read"); } }}><div class="grow"><b>${armed2 ? "Tap again to restore the saved copy" : broken ? "Restore saved copy" : "Undo today's changes"}</b><span class="d">Saved on ${localStorage.getItem(LS+"-snapdate") || "an unknown date"}</span></div></button>`}
       <button class="cell danger" onClick=${() => { if (!armed) { setArmed(true); return setTimeout(() => setArmed(false), 4000); } setArmed(false); replaceDB(blank(), "All data deleted"); }}><div class="grow"><b>${armed ? "Tap again to delete everything (back up first)" : "Delete all data"}</b></div></button>
     </section>
     <p class="foot">Your data stays on this phone. Once a day the app saves a backup file to Downloads (standard-DATE.json); Syncthing carries it off the phone. ${DB.lastExport ? `Last backup ${short(key(new Date(DB.lastExport)))}.` : "No backup yet."}</p>
     <input type="file" name="import" accept="application/json,.json" hidden ref=${fileRef} onChange=${(e) => importData(e.target)}/>`;
 }
-function hasSnap(){ try { return !!localStorage.getItem(LS+"-snap"); } catch(e){ return false; } }
+function hasSnap(){ try { return !!localStorage.getItem(LS+"-snap") && (broken || localStorage.getItem(LS+"-snapdate") === today()); } catch(e){ return false; } }
 
 function exportData(){ download(); toast("Backup saved to Downloads"); }
 function importData(input){
